@@ -12,6 +12,7 @@ Environment=HOME=/home/juni
 Environment=USER=juni
 Environment=PYTHONUNBUFFERED=1
 Environment=INKY_SOCKET=/run/inky-terminal/input.sock
+EnvironmentFile=-/home/juni/inky/refresh.conf
 RuntimeDirectory=inky-terminal
 RuntimeDirectoryMode=0700
 ExecStart=/usr/bin/python3 /home/juni/inky/inky_terminal_service.py

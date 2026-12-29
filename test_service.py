@@ -17,7 +17,8 @@ class EPD:
     def display(self, img): print('full')
     def init_part(self): pass
     def display_Partial(self, img, *region):
-        assert region == (0,0,800,480)
+        x,y,r,b = region
+        assert 0 <= x < r <= 800 and 0 <= y < b <= 480 and x%8 == r%8 == 0
         print('partial')
     def sleep(self): print('sleep')
 import sys

@@ -27,7 +27,8 @@ sys.path[:0] = [str(ROOT / "lib"), str(ROOT)]
 from waveshare_epd import epd7in5_V2
 
 WIDTH, HEIGHT = 800, 480
-REFRESH_DEBOUNCE = 0.45
+from concurrent.futures import ThreadPoolExecutor
+from PIL import ImageChops
 FULL_REFRESH_EVERY = 40       # Full refresh after this many partial updates
 FULL_REFRESH_INTERVAL = 900   # Or after 15 minutes, whichever comes first
 MAX_HISTORY = 200
@@ -137,7 +138,10 @@ class InkyTerminal:
         self.scrollback = deque(maxlen=MAX_SCROLLBACK)
         self.scroll_offset = 0
         self.status = "READY"
-        self.last_render = 0
+        self.previous = None
+        self.job = None
+        self.redraw = False
+        self.timing = os.getenv("INKY_TIMING") == "1"
         self.partial_mode = False
         self.partial_updates = 0
         self.last_full_refresh = 0.0
@@ -247,7 +251,7 @@ class InkyTerminal:
                 command, shell=True, executable="/bin/bash",
                 cwd=self.cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, bufsize=0, env=env,
-                preexec_fn=os.setsid
+                start_new_session=True
             )
             os.set_blocking(self.running.stdout.fileno(), False)
             self.running_command = command
@@ -437,14 +441,12 @@ class InkyTerminal:
             y = 70 + screen_row * 19
             d.text((12, y), f"{row+1:03d}", font=SMALL, fill=BLACK)
             text = self.doc_lines[row]
-            d.text((55, y), text[:105], font=FONT, fill=BLACK)
-
-        # Cursor indicator; the e-paper cursor is a small block at line end/position.
-        if self.doc_scroll <= self.doc_row < self.doc_scroll + visible:
-            y = 70 + (self.doc_row - self.doc_scroll) * 19
-            prefix = self.doc_lines[self.doc_row][:self.doc_col]
-            x = 55 + int(d.textlength(prefix, font=FONT))
-            d.rectangle((x, y, x+7, y+15), fill=BLACK)
+            columns = int((WIDTH - 68) / d.textlength("M", font=FONT))
+            start = max(0, self.doc_col - columns + 1) if row == self.doc_row else 0
+            d.text((55, y), text[start:start+columns], font=FONT, fill=BLACK)
+            if row == self.doc_row:
+                x = 55 + round(d.textlength(text[start:self.doc_col], font=FONT))
+                d.line((x, y+18, x+7, y+18), fill=BLACK)
 
         d.line((10, 438, WIDTH-10, 438), fill=BLACK, width=1)
         status = f"{'MODIFIED' if self.doc_dirty else 'SAVED'} | line {self.doc_row+1}/{len(self.doc_lines)} | col {self.doc_col+1}"
@@ -670,8 +672,7 @@ class InkyTerminal:
 
     def request_render(self, force=False):
         self.render_pending = True
-        if force:
-            self.render(force=True)
+        self.redraw |= force
 
     def draw_header(self, draw, title):
         draw.rectangle((0, 0, WIDTH, 34), fill=BLACK)
@@ -706,7 +707,7 @@ class InkyTerminal:
         d.text((12 + d.textlength(prompt[-34:], font=SMALL), 438),
                visible_input, font=SMALL, fill=BLACK)
         cursor_x = 12 + d.textlength(prompt[-34:] + visible_input[:max(0, self.cursor-start_cursor)], font=SMALL)
-        d.rectangle((int(cursor_x), 438, int(cursor_x+8), 452), fill=BLACK)
+        d.line((round(cursor_x), 455, round(cursor_x)+6, 455), fill=BLACK)
         footer = f"{self.status} | history {len(self.history)} | PgUp/PgDn scroll | F1 terminal F2 dashboard F4 write"
         d.text((12, 462), footer[:110], font=SMALL, fill=BLACK)
         return img
@@ -735,25 +736,30 @@ class InkyTerminal:
         return img
 
     def render(self, force=False):
-        """
-        Render using the Waveshare partial waveform after an initial full
-        refresh. The supplied driver expects a full-screen framebuffer in
-        display_Partial(), so this updates the full panel without the usual
-        black/white full-refresh flash.
-
-        Periodic full refreshes clear accumulated ghosting.
-        """
-        now = time.monotonic()
-        if not force and now - self.last_render < REFRESH_DEBOUNCE:
+        # Never queue stale images. Only the main loop reads mutable UI state.
+        if self.job is not None:
             return
-
+        started = time.monotonic()
         if self.screen == "dashboard":
             img = self.render_dashboard()
         elif self.screen == "editor":
             img = self.render_editor()
         else:
             img = self.render_terminal()
-        buffer = self.epd.getbuffer(img)
+        self.render_pending = False
+        force |= self.redraw
+        self.redraw = False
+        box = (0, 0, WIDTH, HEIGHT)
+        if self.previous is not None and not force:
+            diff = ImageChops.difference(img, self.previous).getbbox()
+            if not diff:
+                return
+        self.job = self.pool.submit(self.transfer, img, box, started)
+        self.job.add_done_callback(lambda _: self.notify.send(b"r"))
+
+    def transfer(self, img, box, started):
+        now = time.monotonic()
+        buffer = self.epd.getbuffer(img.copy())
 
         try:
             do_full = (
@@ -780,11 +786,14 @@ class InkyTerminal:
             else:
                 # The Waveshare Python driver's partial routine expects the
                 # complete 800x480 framebuffer, even when using a partial window.
-                self.epd.display_Partial(buffer, 0, 0, WIDTH, HEIGHT)
+                self.epd.display_Partial(buffer, *box)
                 self.partial_updates += 1
 
-            self.last_render = time.monotonic()
-            self.render_pending = False
+            if self.timing:
+                region = "full" if do_full else f"partial {box}"
+                print(f"INKY {region} draw={(now-started)*1000:.1f}ms "
+                      f"driver={(time.monotonic()-now)*1000:.1f}ms")
+            self.previous = img
 
         except Exception as e:
             self.partial_mode = False
@@ -792,7 +801,7 @@ class InkyTerminal:
                 raise
             print(f"Partial refresh failed: {e}. Retrying full display.")
             self.full_only = True
-            self.render(force=True)
+            self.transfer(img, box, started)
 
     def run(self, listener):
         boards = {}
@@ -803,11 +812,13 @@ class InkyTerminal:
         def stop(*_):
             self.exit_requested = True
 
+        wake, self.notify = socket.socketpair()
+        self.pool = ThreadPoolExecutor(max_workers=1)
         signal.signal(signal.SIGTERM, stop)
         signal.signal(signal.SIGINT, stop)
         try:
             self.render(force=True)
-            print("Display ready, listening on", SOCKET)
+            print("Display starting, listening on", SOCKET)
             while not self.exit_requested:
                 if time.monotonic() >= retry:
                     retry = time.monotonic() + 2
@@ -828,8 +839,12 @@ class InkyTerminal:
                             if path not in errors:
                                 print("Keyboard unavailable", path, exc)
                                 errors.add(path)
-                sources = [listener, *peers, *(d.fd for d, _ in boards.values())]
+                sources = [wake, listener, *peers, *(d.fd for d, _ in boards.values())]
                 ready, _, _ = select.select(sources, [], [], 0.08)
+                if wake in ready:
+                    wake.recv(1)
+                    self.job.result()
+                    self.job = None
                 if listener in ready:
                     try:
                         peer, _ = listener.accept()
@@ -879,6 +894,9 @@ class InkyTerminal:
                     os.killpg(self.running.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+            self.pool.shutdown(wait=True)
+            wake.close()
+            self.notify.close()
             self.epd.sleep()
 
 

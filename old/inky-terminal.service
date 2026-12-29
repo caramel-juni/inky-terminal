@@ -1,0 +1,25 @@
+[Unit]
+Description=INKY e-paper terminal
+After=local-fs.target
+RequiresMountsFor=/home/juni/inky
+
+[Service]
+Type=simple
+User=juni
+SupplementaryGroups=input spi gpio
+WorkingDirectory=/home/juni/inky
+Environment=HOME=/home/juni
+Environment=USER=juni
+Environment=PYTHONUNBUFFERED=1
+Environment=INKY_SOCKET=/run/inky-terminal/input.sock
+RuntimeDirectory=inky-terminal
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/python3 /home/juni/inky/inky_terminal_service.py
+Restart=on-failure
+RestartSec=5
+StandardInput=null
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

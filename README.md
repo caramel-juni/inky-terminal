@@ -38,7 +38,7 @@ keyboard access can run commands as juni. Socket access is owner-only.
 
 ## Pi acceptance checks
 
-* Confirm the journal reports Display ready and Keyboard connected. Type
+* Confirm the journal reports Display starting and Keyboard connected. Type
   write local.txt on USB, save and close. Unplug and reconnect the keyboard.
 * Attach over SSH, type write remote.txt and some text, press Ctrl+S and
   detach. Continue locally. Verify the files in ~/inky from a normal SSH shell.
@@ -58,3 +58,21 @@ keyboard access can run commands as juni. Socket access is owner-only.
   and checking for a fresh startup in the journal after five seconds.
 * To disable autostart and release the display and USB keyboard run
   sudo systemctl disable --now inky-terminal
+
+## Fast refresh build
+
+Only one display transfer runs at once. Keys continue to update the application
+while the panel is busy. Intermediate images are skipped. Identical frames
+are suppressed unless a redraw is requested. Full refresh cadence stays at
+40 partial updates or 900 seconds on the next changed frame.
+All partial refreshes cover the entire panel. Old INKY_WINDOW settings
+are ignored. Terminal and editor use a thin underline cursor. To log timings
+
+    echo INKY_TIMING=1 >> ~/inky/refresh.conf
+    sudo systemctl restart inky-terminal
+    journalctl -fu inky-terminal
+
+The last value for each setting wins. Use INKY_TIMING=0 to stop logging. Driver duration includes buffer conversion,
+transfer and driver waits. It does not measure optical settling. Save before
+each restart. Run python3 test_refresh.py from the extracted folder to run
+the simulated burst test. Use the previous installer to roll back.
